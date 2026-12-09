@@ -24,8 +24,9 @@ go on.
 │   ├── model.py               # model construction (incl. the oblique random forest and AdaBoost builders, week 6; XGBoost, week 8) + VoteSelector, the feature-selection step (week 8) + build_pipeline(): preprocessing + selection + model as one estimator (week 5)
 │   ├── evaluate.py           # stratified k-fold cross-validation, out-of-fold report + fairness check (week 4), corrected paired test to compare two models (week 6), several metrics and out-of-fold probabilities (week 7)
 │   ├── tuning.py             # hyperparameter tuning with Optuna + nested cross-validation (week 5)
-│   └── results.py            # saves each run's report to disk, and its scores to the runs table (week 7)
-├── results/                  # created automatically -- one report per run + runs.csv, the table of all runs (not tracked in git)
+│   ├── results.py            # saves each run's report to disk, and its scores to the runs table (week 7)
+│   └── explain.py            # explanations of the final model: permutation importance, SHAP and LIME (week 13)
+├── results/                  # created automatically -- one report per run + runs.csv, the table of all runs, and explain_<run>/ with the explanation plots (not tracked in git)
 ├── models/                   # created automatically -- model.joblib, the final fitted pipeline (not tracked in git)
 └── data/
     ├── compas_two_year_recidivism.csv
@@ -48,6 +49,7 @@ This table is updated after each practical class, so you can always see what cha
 | 8 | XGBoost + feature selection | New model type `xgboost` (`XGBClassifier`, from the `xgboost` package: gradient boosting with extra regularisation, multi-threaded, handles missing values itself), now the model `main.py` runs, with its search space in `config.yaml`; **feature selection** as a learned step of the Pipeline: new `VoteSelector` class in `src/model.py` (a random forest, gradient boosting and an L1 logistic regression vote; features with at least `min_votes` votes are kept), placed between `"prep"` and `"model"` by `build_pipeline()` when the new `feature_selection` section of `config.yaml` switches it on, so it is re-fitted on the training rows of every fold (never on the rows it is scored on); with tuning on, `select__min_votes` is tuned with the model and assessed by nested CV; the pipeline caches fitted preprocessing and selection steps during a run (`Pipeline(memory=...)`, a temporary folder deleted at the end), so tuning doesn't refit them in every trial; the final model's kept features are printed, and the scoreboard records the selection setting -- see "Feature selection" below |
 | 10 | Missing values + a deployable pipeline | The numeric imputer is a config choice (`preprocessing.imputation.numeric_strategy`): `median`, `mean`, `knn` (`KNNImputer`), `iterative` (MICE with one completed dataset, `IterativeImputer`) or `random_forest` (the missForest idea: `IterativeImputer` with a random forest per column); the numeric columns are now scaled **before** they are imputed (scalers ignore gaps when fitting, and KNN needs one scale); none of the imputers looks at the target, so they also run on new data; the runs table and report record the imputer; `main.py` **saves the final fitted pipeline** to `models/model.joblib`; new **`predict.py`**: `python predict.py new.csv predictions.csv` cleans the file with the same rules (no rows dropped) and writes one row per input row (id, probability, prediction); `data/compas_new_people.csv` to try it -- see "Missing values" and "Predicting new data" below |
 | 11 | Outliers and anomaly detection | New `AnomalyScore` class in `src/preprocessing.py`: an Isolation Forest or a Local Outlier Factor (`novelty=True`, so it can score new rows) fitted on the training rows of each fold, which appends an `anomaly_score` column (higher = more unusual) to the preprocessed features; `build_pipeline()` places it right after `"prep"` (before feature selection, which can keep or drop it) when the new `anomaly` section of `config.yaml` sets `method` to `isolation_forest` or `lof` (`none` by default); the runs table, the printed header and the report record the anomaly method; nothing changes in `predict.py`: the saved Pipeline already contains the fitted detector -- see "Anomaly scores" below |
+| 13 | Explaining the model | New `src/explain.py`, called by `main.py` after the final refit when the new `explain` section of `config.yaml` is enabled: **global** explanations -- permutation importance of each original column (measured on the validation rows of each fold, by a copy of the pipeline fitted on that fold's training rows) and SHAP (`TreeExplainer` on the probability for tree models, SHAP's model-agnostic explainer otherwise) on a sample of development rows, as a bar and a beeswarm plot -- and **local** explanations of the development-set people listed in `explain.ids`: a SHAP waterfall (base value + contributions = the person's probability) and a LIME plot (a small weighted linear model around the person, in the original columns, with its fidelity R²); every plot is saved as an image in `results/explain_<run>/`, including two side-by-side summaries (`rankings.png`: both global rankings; `person_<id>.png`: SHAP vs LIME for each person), and the tables go to the printed output and the run's report; `shap`, `lime` and `matplotlib` added to `requirements.txt` -- see "Explaining the model" below |
 
 ## Preprocessing decisions
 
@@ -141,6 +143,21 @@ Values that break a domain rule are **invalid** and become gaps (`diagnostics.va
 The detector is fitted on the training rows of each fold, inside the Pipeline, and doesn't use the target, so it runs unchanged on new data. `contamination` isn't used: it only moves the yes/no cut, and the pipeline keeps the score itself.
 
 **Comparing runs:** the scoreboard ranks every run on the same data, whatever its preprocessing. To measure what one setting adds (an imputer, an anomaly method, feature selection), compare two runs that differ only in that setting.
+
+## Explaining the model
+
+With `explain.enabled`, every run ends by explaining the final model (the one saved for `predict.py`):
+
+| Output (in `results/explain_<run>/`) | Question it answers | Notes |
+|---|---|---|
+| `permutation_importance.png` | which original columns the model relies on | the drop in the selection metric when one column is shuffled, on the validation rows of each fold (mean ± std over folds); correlated columns share their importance |
+| `shap_bar.png`, `shap_beeswarm.png` | how much each feature moves the probability, and in which direction | on `n_rows` development rows; only the features the model receives (after feature selection) |
+| `shap_waterfall_<id>.png` | why this person got this probability | base value (the average over `n_background` rows) + contributions = the probability |
+| `lime_<id>.png` | the same, as readable rules | a local linear approximation with at most `lime_num_features` features; check its fidelity R² in the report, and that it is stable across seeds |
+| `rankings.png` | do the two global rankings agree? | permutation importance (helps the model be right) next to mean \|SHAP\| (moves the predictions), in the same feature order |
+| `person_<id>.png` | do SHAP and LIME agree on this person? | SHAP contributions (with the person's values) next to LIME's weights; the titles give the probability, SHAP's base value and LIME's fidelity R² |
+
+`explain.ids` lists the people to explain by their `id`; ids that are not in the development set are skipped (the locked test set is never touched). Set `explain.enabled: false` to skip it.
 
 ## Predicting new data
 
@@ -261,6 +278,7 @@ This loads `config.yaml`, diagnoses and cleans the data (week 3), locks the fina
 - with tuning on, **Tuning**: the nested cross-validation score (the honest score of the tuned model) and the chosen hyperparameters
 - **All metrics**: mean ± std of every metric
 - **Scoreboard**: this run next to the earlier runs on the same data and metric, best first
+- with `explain.enabled`, **Explanations**: permutation importance next to mean |SHAP| for every feature, and the SHAP and LIME explanations of the people in `explain.ids` (images in `results/explain_<run>/`, including `rankings.png` and `person_<id>.png`)
 - the final model (refit on all development rows), the features it keeps (with feature selection on), where the full report was saved and where the model was saved for `predict.py`
 
 The full detail -- per-fold tables for every metric, the tuning report, the out-of-fold confusion matrix and classification report, the false-positive-rate-by-race comparison with COMPAS's own score -- goes to the results file.
